@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -119,6 +120,23 @@ func TestReadEventsLimitAndAfter(t *testing.T) {
 	events := decodeEventList(t, rr.Body.Bytes())
 	if len(events) != 2 {
 		t.Fatalf("expected 2 events with limit=2, got %d", len(events))
+	}
+	var second struct {
+		ServerSeq int64 `json:"server_seq"`
+	}
+	if err := json.Unmarshal(events[1], &second); err != nil || second.ServerSeq <= 0 {
+		t.Fatalf("expected positive server_seq in event, got %s (err=%v)", string(events[1]), err)
+	}
+	afterTarget := "/v1/events?after=" + strconv.FormatInt(second.ServerSeq, 10) + "&limit=2"
+	reqAfter := signedReadRequest(afterTarget, dev, "k1", priv)
+	rrAfter := httptest.NewRecorder()
+	readH.ServeHTTP(rrAfter, reqAfter)
+	if rrAfter.Code != http.StatusOK {
+		t.Fatalf("expected 200 on after query, got %d body=%s", rrAfter.Code, rrAfter.Body.String())
+	}
+	afterEvents := decodeEventList(t, rrAfter.Body.Bytes())
+	if len(afterEvents) != 1 {
+		t.Fatalf("expected 1 event after seq %d, got %d", second.ServerSeq, len(afterEvents))
 	}
 }
 

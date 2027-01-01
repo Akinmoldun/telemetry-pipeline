@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"telemetry-pipeline/agent/internal/envelope"
@@ -441,7 +442,7 @@ func runRotateKey(o *outbox.Outbox, server, token, newKeyID string, client *http
 	if err != nil {
 		return "", "", "", err
 	}
-	req, err := http.NewRequest(http.MethodPost, server+"/v1/admin/devices/"+deviceID+"/keys", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(server, "/")+"/v1/admin/devices/"+deviceID+"/keys", bytes.NewReader(body))
 	if err != nil {
 		return "", "", "", err
 	}

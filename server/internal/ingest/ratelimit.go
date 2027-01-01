@@ -51,6 +51,13 @@ func (rl *RateLimiter) Allow(key string) (bool, time.Duration) {
 	now := rl.now()
 	b, ok := rl.buckets[key]
 	if !ok {
+		if len(rl.buckets) > 10000 {
+			for k, existing := range rl.buckets {
+				if now.Sub(existing.last) > 10*time.Minute {
+					delete(rl.buckets, k)
+				}
+			}
+		}
 		b = &tokenBucket{tokens: rl.burst, last: now}
 		rl.buckets[key] = b
 	}
