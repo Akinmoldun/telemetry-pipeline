@@ -1,0 +1,4 @@
+*.go linguist-detectable=true
+*.sh linguist-detectable=true
+*.sql linguist-detectable=true
+*.sql linguist-language=PLpgSQL
