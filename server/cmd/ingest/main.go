@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"telemetry-pipeline/server/internal/anchor"
+	"telemetry-pipeline/server/internal/auth"
 	"telemetry-pipeline/server/internal/config"
 	"telemetry-pipeline/server/internal/db"
 	"telemetry-pipeline/server/internal/ingest"
@@ -78,13 +79,20 @@ func main() {
 		w.Write([]byte(`{"status":"ok"}`))
 	})
 
-	r.Post("/v1/ingest", ingH.ServeHTTP)
+	rl := ingest.NewRateLimiter(10, 20)
+	r.With(rl.Middleware).Post("/v1/ingest", ingH.ServeHTTP)
 	r.Get("/v1/events", readH.ServeHTTP)
 	r.Handle("/v1/admin", adminH)
 	r.Handle("/v1/admin/*", adminH)
 
-	// metrics endpoint
-	r.Get("/metrics", metricsHandler(pool))
+	// metrics endpoint (operator auth required)
+	r.Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !auth.OperatorOK(r, cfg.OperatorToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		metricsHandler(pool)(w, r)
+	})
 
 	srv := &http.Server{
 		Addr:         cfg.ListenAddr,

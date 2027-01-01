@@ -14,6 +14,7 @@
 ## Does not protect against
 - A compromised device with a valid private key.
 - An attacker who can rewrite both the database and the anchor log, or who can read the anchor signing key. Keep the anchor key and anchor log safe and copy the anchor log off the database host.
+- Mutual TLS (mTLS): the server uses server-side TLS only without client certificates; device identity is verified at the application layer with Ed25519 signatures.
 - Traffic analysis.
 
 ## Operator duties

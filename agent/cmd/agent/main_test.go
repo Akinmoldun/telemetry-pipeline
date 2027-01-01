@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -225,5 +226,145 @@ func TestSyncRetriesDBInsertFailed(t *testing.T) {
 	failed, _ := o.CountFailed()
 	if pending != 0 || failed != 0 {
 		t.Fatalf("expected pending=0 failed=0, got pending=%d failed=%d", pending, failed)
+	}
+}
+
+func TestSleepBackoffWithJitter(t *testing.T) {
+	b := time.Second
+	for i := 0; i < 20; i++ {
+		cur := b
+		d := nextBackoffWithJitter(&b)
+		if d < cur || d > cur+cur/2 {
+			t.Fatalf("backoff %v out of expected jitter range [%v, %v]", d, cur, cur+cur/2)
+		}
+		if b > 60*time.Second {
+			t.Fatalf("backoff exceeded 60s cap: %v", b)
+		}
+	}
+	if b != 60*time.Second {
+		t.Fatalf("expected backoff to cap at 60s, got %v", b)
+	}
+}
+
+func TestRotateKeySuccessAndFailure(t *testing.T) {
+	o, deviceID, oldPriv := newTestAgent(t)
+	oldPrivHex := hex.EncodeToString(oldPriv)
+	if err := o.SetMeta("private_key", oldPrivHex); err != nil {
+		t.Fatal(err)
+	}
+	// Record an event signed by the old key before rotation.
+	recordTestEvents(t, o, deviceID, oldPriv, 1)
+
+	var gotAuth, gotPath, gotKeyID, gotPub string
+	var status atomic.Int32
+	status.Store(http.StatusInternalServerError)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		var body struct {
+			KeyID     string `json:"key_id"`
+			PublicKey string `json:"public_key"`
+			Status    string `json:"status"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad_json", http.StatusBadRequest)
+			return
+		}
+		gotKeyID = body.KeyID
+		gotPub = body.PublicKey
+		if code := int(status.Load()); code != http.StatusOK {
+			http.Error(w, "error", code)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"device_id": deviceID, "key_id": body.KeyID, "status": body.Status})
+	}))
+	defer srv.Close()
+
+	// On server error, local key metadata must remain unchanged.
+	if _, _, _, err := runRotateKey(o, srv.URL, "secret-tok", "k2", srv.Client()); err == nil {
+		t.Fatal("expected rotate-key to fail when server returns 500")
+	}
+	if kid, _ := o.GetMeta("key_id"); kid != "default" {
+		t.Fatalf("key_id changed on failure: %q", kid)
+	}
+	if pk, _ := o.GetMeta("private_key"); pk != oldPrivHex {
+		t.Fatal("private_key changed on failure")
+	}
+
+	// On success, local key metadata updates and old pending event remains intact.
+	status.Store(http.StatusOK)
+	gotDev, newID, pubHex, err := runRotateKey(o, srv.URL, "secret-tok", "k2", srv.Client())
+	if err != nil {
+		t.Fatalf("rotate-key failed: %v", err)
+	}
+	if gotDev != deviceID || newID != "k2" {
+		t.Fatalf("unexpected return values: device=%s key=%s", gotDev, newID)
+	}
+	if gotAuth != "Bearer secret-tok" {
+		t.Fatalf("unexpected Authorization header: %q", gotAuth)
+	}
+	if gotPath != "/v1/admin/devices/"+deviceID+"/keys" {
+		t.Fatalf("unexpected path: %q", gotPath)
+	}
+	if gotKeyID != "k2" || gotPub != pubHex {
+		t.Fatalf("unexpected payload key_id=%q pub_match=%v", gotKeyID, gotPub == pubHex)
+	}
+	if kid, _ := o.GetMeta("key_id"); kid != "k2" {
+		t.Fatalf("expected stored key_id k2, got %q", kid)
+	}
+	newPrivHex, _ := o.GetMeta("private_key")
+	if newPrivHex == "" || newPrivHex == oldPrivHex {
+		t.Fatal("expected stored private_key to be updated")
+	}
+	newPriv, err := signing.LoadPrivateKey(newPrivHex)
+	if err != nil {
+		t.Fatalf("stored rotated private_key invalid: %v", err)
+	}
+	if signing.PublicKeyHex(newPriv) != pubHex {
+		t.Fatal("rotated private_key does not match sent public_key")
+	}
+	rows, err := o.ListPending(10)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expected old pending event intact, got len=%d err=%v", len(rows), err)
+	}
+	env, err := envelope.Decode(rows[0].EnvelopeBytes[len(envelope.Prefix)+1:])
+	if err != nil || env.KeyID != "default" {
+		t.Fatalf("expected old pending event to keep key_id=default, got %+v err=%v", env, err)
+	}
+}
+
+func TestOutboxPendingFailedAndRequeue(t *testing.T) {
+	o, deviceID, priv := newTestAgent(t)
+	ids := recordTestEvents(t, o, deviceID, priv, 3)
+
+	if n, err := o.CountPending(); err != nil || n != 3 {
+		t.Fatalf("expected 3 pending, got %d err=%v", n, err)
+	}
+	if n, err := o.CountFailed(); err != nil || n != 0 {
+		t.Fatalf("expected 0 failed, got %d err=%v", n, err)
+	}
+	if err := o.MarkFailed(ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.MarkDone(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	pendingRows, err := o.ListPending(10)
+	if err != nil || len(pendingRows) != 1 || pendingRows[0].EventID != ids[2] {
+		t.Fatalf("expected only %s pending, got %+v err=%v", ids[2], pendingRows, err)
+	}
+	failedRows, err := o.ListFailed(10)
+	if err != nil || len(failedRows) != 1 || failedRows[0].EventID != ids[1] {
+		t.Fatalf("expected only %s failed, got %+v err=%v", ids[1], failedRows, err)
+	}
+	requeued, err := o.RequeueFailed()
+	if err != nil || requeued != 1 {
+		t.Fatalf("expected 1 requeued, got %d err=%v", requeued, err)
+	}
+	if n, _ := o.CountPending(); n != 2 {
+		t.Fatalf("expected 2 pending after requeue, got %d", n)
+	}
+	if n, _ := o.CountFailed(); n != 0 {
+		t.Fatalf("expected 0 failed after requeue, got %d", n)
 	}
 }

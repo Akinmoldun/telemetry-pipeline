@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,6 +102,8 @@ func main() {
 	}
 
 	var accepted, rejected int64
+	var latMu sync.Mutex
+	var latencies []time.Duration
 	start := time.Now()
 
 	var wg sync.WaitGroup
@@ -136,11 +139,16 @@ func main() {
 				}
 				body := map[string]any{"device_id": d.id, "events": events}
 				b, _ := json.Marshal(body)
+				reqStart := time.Now()
 				resp, err := http.Post(server+"/v1/ingest", "application/json", bytes.NewReader(b))
+				reqDur := time.Since(reqStart)
 				if err != nil {
 					fmt.Println("post err", err)
 					return
 				}
+				latMu.Lock()
+				latencies = append(latencies, reqDur)
+				latMu.Unlock()
 				raw, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
 				if resp.StatusCode != http.StatusOK {
@@ -167,8 +175,26 @@ func main() {
 	wg.Wait()
 	elapsed := time.Since(start)
 	total := int64(devices * eventsPerDevice)
-	fmt.Printf("devices=%d events=%d accepted=%d rejected=%d elapsed=%s eps=%.0f\n",
-		devices, total, accepted, rejected, elapsed, float64(total)/elapsed.Seconds())
+	p50, p99 := percentile(latencies, 0.50), percentile(latencies, 0.99)
+	fmt.Printf("devices=%d events=%d accepted=%d rejected=%d elapsed=%s eps=%.0f p50=%s p99=%s\n",
+		devices, total, accepted, rejected, elapsed, float64(total)/elapsed.Seconds(), p50, p99)
+}
+
+func percentile(durs []time.Duration, p float64) time.Duration {
+	if len(durs) == 0 {
+		return 0
+	}
+	sorted := make([]time.Duration, len(durs))
+	copy(sorted, durs)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	idx := int(p*float64(len(sorted)-1) + 0.5)
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
 }
 
 func getenv(k, d string) string {

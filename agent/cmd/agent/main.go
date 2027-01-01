@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"os"
 	"time"
@@ -39,6 +40,8 @@ func main() {
 		requeueCmd(args)
 	case "sync":
 		syncCmd(args)
+	case "rotate-key":
+		rotateKeyCmd(args)
 	default:
 		usage()
 		os.Exit(1)
@@ -46,8 +49,10 @@ func main() {
 }
 
 func usage() {
-	fmt.Println("agent <init-device|record|outbox|requeue|sync> [flags]")
+	fmt.Println("agent <init-device|record|outbox|requeue|sync|rotate-key> [flags]")
 }
+
+var httpClient = &http.Client{Timeout: 30 * time.Second}
 
 func dbPath(flagVal string) string {
 	if flagVal != "" {
@@ -285,7 +290,7 @@ func runSync(o *outbox.Outbox, deviceID, server string, batchSize int) error {
 		if err != nil {
 			return fmt.Errorf("encode err: %w", err)
 		}
-		resp, err := http.Post(server+"/v1/ingest", "application/json", bytes.NewReader(body))
+		resp, err := httpClient.Post(server+"/v1/ingest", "application/json", bytes.NewReader(body))
 		if err != nil {
 			fmt.Println("network err:", err)
 			sleepBackoff(&backoff)
@@ -381,10 +386,102 @@ func runSync(o *outbox.Outbox, deviceID, server string, batchSize int) error {
 	return nil
 }
 
-func sleepBackoff(b *time.Duration) {
-	time.Sleep(*b)
+func rotateKeyCmd(args []string) {
+	fs := flag.NewFlagSet("rotate-key", flag.ExitOnError)
+	dbp := fs.String("db", "agent.db", "db path")
+	server := fs.String("server", "http://localhost:8080", "server url")
+	token := fs.String("token", "", "operator bearer token")
+	newKeyID := fs.String("key-id", "", "new key id (optional)")
+	fs.Parse(args)
+	if *token == "" {
+		*token = os.Getenv("OPERATOR_TOKEN")
+	}
+	if *token == "" {
+		fmt.Fprintln(os.Stderr, "token required (--token or OPERATOR_TOKEN)")
+		os.Exit(1)
+	}
+	o, err := outbox.Open(dbPath(*dbp))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "err", err)
+		os.Exit(1)
+	}
+	defer o.Close()
+	deviceID, keyID, pubHex, err := runRotateKey(o, *server, *token, *newKeyID, httpClient)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rotate-key error:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("device_id=%s\nkey_id=%s\npublic_key=%s\n", deviceID, keyID, pubHex)
+}
+
+func runRotateKey(o *outbox.Outbox, server, token, newKeyID string, client *http.Client) (string, string, string, error) {
+	if client == nil {
+		client = httpClient
+	}
+	deviceID, err := o.GetDeviceID()
+	if err != nil {
+		return "", "", "", err
+	}
+	if deviceID == "" {
+		return "", "", "", fmt.Errorf("device not initialized")
+	}
+	if newKeyID == "" {
+		newKeyID = "k-" + time.Now().UTC().Format("20060102T150405Z") + "-" + uuid.New().String()[:8]
+	}
+	pub, priv, err := genKey()
+	if err != nil {
+		return "", "", "", err
+	}
+	pubHex := hex.EncodeToString(pub)
+	body, err := json.Marshal(map[string]any{
+		"key_id":     newKeyID,
+		"public_key": pubHex,
+		"status":     "active",
+	})
+	if err != nil {
+		return "", "", "", err
+	}
+	req, err := http.NewRequest(http.MethodPost, server+"/v1/admin/devices/"+deviceID+"/keys", bytes.NewReader(body))
+	if err != nil {
+		return "", "", "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", "", err
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", "", fmt.Errorf("server returned %d: %s", resp.StatusCode, string(respBody))
+	}
+	// Update local signing key only after the server accepts the new public key.
+	// Existing pending events in the outbox stay signed by their original key.
+	if err := o.SetMeta("private_key", hex.EncodeToString(priv)); err != nil {
+		return "", "", "", err
+	}
+	if err := o.SetMeta("key_id", newKeyID); err != nil {
+		return "", "", "", err
+	}
+	return deviceID, newKeyID, pubHex, nil
+}
+
+func nextBackoffWithJitter(b *time.Duration) time.Duration {
+	base := *b
+	jitter := time.Duration(0)
+	if maxJitter := int64(base / 2); maxJitter > 0 {
+		if n, err := rand.Int(rand.Reader, big.NewInt(maxJitter+1)); err == nil {
+			jitter = time.Duration(n.Int64())
+		}
+	}
 	*b *= 2
 	if *b > 60*time.Second {
 		*b = 60 * time.Second
 	}
+	return base + jitter
+}
+
+func sleepBackoff(b *time.Duration) {
+	time.Sleep(nextBackoffWithJitter(b))
 }

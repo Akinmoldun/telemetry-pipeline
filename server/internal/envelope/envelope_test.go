@@ -1,6 +1,7 @@
 package envelope
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 )
@@ -27,10 +28,24 @@ func TestValidateAndCanonical(t *testing.T) {
 		t.Fatal("empty")
 	}
 	// decode roundtrip
-	dec, err := Decode(b[len("telemetry-envelope-v1")+1:])
-	// Decode expects raw envelope json only; adjust: extract json part
-	_ = dec
-	_ = err
+	prefix := []byte(Prefix + "\x00")
+	if !bytes.HasPrefix(b, prefix) {
+		t.Fatalf("missing prefix in canonical bytes: %q", b)
+	}
+	dec, err := Decode(b[len(prefix):])
+	if err != nil {
+		t.Fatalf("Decode failed: %v", err)
+	}
+	if dec.Version != e.Version ||
+		dec.EventID != e.EventID ||
+		dec.DeviceID != e.DeviceID ||
+		dec.KeyID != e.KeyID ||
+		dec.Seq != e.Seq ||
+		dec.RecordedAt != e.RecordedAt ||
+		dec.Type != e.Type ||
+		!bytes.Equal(dec.Payload, e.Payload) {
+		t.Fatalf("decoded envelope mismatch:\n got: %+v (%s)\nwant: %+v (%s)", dec, dec.Payload, e, e.Payload)
+	}
 }
 
 func TestRejectBadSeq(t *testing.T) {

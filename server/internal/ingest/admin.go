@@ -181,6 +181,19 @@ func (h *AdminHandler) verifyChain(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad_request", http.StatusBadRequest)
 		return
 	}
+	if _, err := uuid.Parse(deviceID); err != nil {
+		http.Error(w, "bad_device_id", http.StatusBadRequest)
+		return
+	}
+	dev, err := h.Pool.GetDevice(r.Context(), deviceID)
+	if err != nil {
+		http.Error(w, "server_error", http.StatusInternalServerError)
+		return
+	}
+	if dev == nil {
+		http.Error(w, "unknown_device", http.StatusNotFound)
+		return
+	}
 	idx, err := h.Pool.VerifyChain(r.Context(), deviceID, h.Anchors)
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
